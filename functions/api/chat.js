@@ -92,27 +92,41 @@ export async function onRequestPost({ request, env }) {
   if (!safeMessages.length) return json({ error: 'empty_messages' }, 400, origin);
   if (total > MAX_TOTAL_CHARS) return json({ error: 'too_large' }, 413, origin);
 
-  let upstreamRes;
-  try {
-    upstreamRes = await fetch('https://api.siliconflow.cn/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + apiKey },
-      body: JSON.stringify({
-        model: MODEL,          // ← 永远是这个模型，不接受外部指定
-        messages: safeMessages,
-        stream: true,
-        max_tokens: MAX_TOKENS,
-        temperature: 0.9,
-      }),
-    });
-  } catch (e) {
-    return json({ error: 'upstream_error', detail: String(e) }, 502, origin);
+  // 上游偶发 429（RPM limit exceeded，硅基流动免费模型限流）时，短暂退避后**重试同一个模型**
+  // —— 绝不切换到其它（可能收费的）模型。
+  const ATTEMPTS = 4;
+  let upstreamRes = null;
+  for (let i = 0; i < ATTEMPTS; i++) {
+    try {
+      upstreamRes = await fetch('https://api.siliconflow.cn/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + apiKey },
+        body: JSON.stringify({
+          model: MODEL,          // ← 永远是这个模型，不接受外部指定
+          messages: safeMessages,
+          stream: true,
+          max_tokens: MAX_TOKENS,
+          temperature: 0.9,
+        }),
+      });
+    } catch (e) {
+      upstreamRes = null;
+      if (i < ATTEMPTS - 1) { await new Promise((r) => setTimeout(r, 400 + i * 400)); continue; }
+      return json({ error: 'upstream_error', detail: String(e) }, 502, origin);
+    }
+    if (upstreamRes.ok && upstreamRes.body) break;
+    // 只有 429 / 5xx 才重试；401 这类鉴权错误直接返回
+    if (i < ATTEMPTS - 1 && (upstreamRes.status === 429 || upstreamRes.status >= 500)) {
+      await new Promise((r) => setTimeout(r, 300 + i * 450));
+      continue;
+    }
+    break;
   }
 
-  // 上游失败直接把状态码透传，前端自行提示；不做任何模型降级/重试
-  if (!upstreamRes.ok || !upstreamRes.body) {
-    const detail = await upstreamRes.text().catch(() => '');
-    return json({ error: 'upstream_' + upstreamRes.status, detail: detail.slice(0, 300) }, 502, origin);
+  if (!upstreamRes || !upstreamRes.ok || !upstreamRes.body) {
+    const detail = upstreamRes ? await upstreamRes.text().catch(() => '') : '';
+    const status = upstreamRes ? upstreamRes.status : 502;
+    return json({ error: 'upstream_' + status, detail: String(detail).slice(0, 300) }, 502, origin);
   }
 
   const encoder = new TextEncoder();

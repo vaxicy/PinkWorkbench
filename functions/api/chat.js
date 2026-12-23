@@ -94,7 +94,8 @@ export async function onRequestPost({ request, env }) {
 
   // 上游偶发 429（RPM limit exceeded，硅基流动免费模型限流）时，短暂退避后**重试同一个模型**
   // —— 绝不切换到其它（可能收费的）模型。
-  const ATTEMPTS = 4;
+  const ATTEMPTS = 5;
+  const BACKOFF = [600, 1200, 2000, 3000];
   let upstreamRes = null;
   for (let i = 0; i < ATTEMPTS; i++) {
     try {
@@ -111,13 +112,13 @@ export async function onRequestPost({ request, env }) {
       });
     } catch (e) {
       upstreamRes = null;
-      if (i < ATTEMPTS - 1) { await new Promise((r) => setTimeout(r, 400 + i * 400)); continue; }
+      if (i < ATTEMPTS - 1) { await new Promise((r) => setTimeout(r, BACKOFF[i] || 3500)); continue; }
       return json({ error: 'upstream_error', detail: String(e) }, 502, origin);
     }
     if (upstreamRes.ok && upstreamRes.body) break;
     // 只有 429 / 5xx 才重试；401 这类鉴权错误直接返回
     if (i < ATTEMPTS - 1 && (upstreamRes.status === 429 || upstreamRes.status >= 500)) {
-      await new Promise((r) => setTimeout(r, 300 + i * 450));
+      await new Promise((r) => setTimeout(r, BACKOFF[i] || 3500));
       continue;
     }
     break;
